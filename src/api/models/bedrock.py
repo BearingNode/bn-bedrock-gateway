@@ -77,6 +77,9 @@ bedrock_client = boto3.client(
 SUPPORTED_BEDROCK_EMBEDDING_MODELS = {
     "cohere.embed-multilingual-v3": "Cohere Embed Multilingual",
     "cohere.embed-english-v3": "Cohere Embed English",
+    # embed-v4 requires an inference profile (on-demand not supported);
+    # the logical model ID is mapped to eu.cohere.embed-v4:0 internally.
+    "cohere.embed-v4:0": "Cohere Embed V4",
     "amazon.titan-embed-text-v1": "Titan Embeddings G1 - Text",
     "amazon.titan-embed-text-v2:0": "Titan Embeddings G2 - Text",
     # Disable Titan embedding.
@@ -1376,6 +1379,63 @@ class CohereEmbeddingsModel(BedrockEmbeddingsModel):
         )
 
 
+class CohereEmbeddingsV4Model(BedrockEmbeddingsModel):
+    """Cohere Embed v4 — requires cross-region inference profile in eu-north-1.
+
+    embed-v4 is not available for on-demand invocation; Bedrock requires the
+    eu.cohere.embed-v4:0 system-defined inference profile.  Payload format is
+    identical to v3 except that truncate uses RIGHT (not END).
+    Response format (no embedding_types): same as v3, i.e. {"embeddings": [[...]]}
+    """
+
+    # System-defined cross-region inference profile for eu-north-1.
+    # Use global.cohere.embed-v4:0 if routing globally is preferred.
+    INFERENCE_PROFILE = "eu.cohere.embed-v4:0"
+
+    def _parse_args(self, embeddings_request: EmbeddingsRequest) -> dict:
+        texts = []
+        if isinstance(embeddings_request.input, str):
+            texts = [embeddings_request.input]
+        elif isinstance(embeddings_request.input, list):
+            texts = embeddings_request.input
+        elif isinstance(embeddings_request.input, Iterable):
+            encodings = []
+            for inner in embeddings_request.input:
+                if isinstance(inner, int):
+                    encodings.append(inner)
+                else:
+                    text = ENCODER.decode(list(inner))
+                    texts.append(text)
+            if encodings:
+                texts.append(ENCODER.decode(encodings))
+
+        return {
+            "texts": texts,
+            "input_type": "search_document",
+            "truncate": "RIGHT",  # v4: NONE|LEFT|RIGHT (v3 used END which is invalid here)
+        }
+
+    def embed(self, embeddings_request: EmbeddingsRequest) -> EmbeddingsResponse:
+        # Always invoke via inference profile — direct model ID raises ValidationException
+        response = self._invoke_model(
+            args=self._parse_args(embeddings_request),
+            model_id=self.INFERENCE_PROFILE,
+        )
+        response_body = json.loads(response.get("body").read())
+        if DEBUG:
+            logger.info("Bedrock response body: " + str(response_body))
+
+        # v4 always returns embeddings_by_type (dict) regardless of whether
+        # embedding_types was specified.  Extract the float vectors.
+        embeddings = response_body["embeddings"]["float"]
+
+        return self._create_response(
+            embeddings=embeddings,
+            model=embeddings_request.model,
+            encoding_format=embeddings_request.encoding_format,
+        )
+
+
 class TitanEmbeddingsModel(BedrockEmbeddingsModel):
     def _parse_args(self, embeddings_request: EmbeddingsRequest) -> dict:
         if isinstance(embeddings_request.input, str):
@@ -1507,6 +1567,8 @@ def get_embeddings_model(model_id: str) -> BedrockEmbeddingsModel:
     match model_name:
         case "Cohere Embed Multilingual" | "Cohere Embed English":
             return CohereEmbeddingsModel()
+        case "Cohere Embed V4":
+            return CohereEmbeddingsV4Model()
         case "Titan Embeddings G2 - Text":
             return TitanEmbeddingsModel()
         case "Nova Multimodal Embeddings V2":
